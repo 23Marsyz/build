@@ -38,6 +38,7 @@ jobs:
           echo "build_type=$(jq -r '.buildType // "release"' payload.json)" >> "$GITHUB_OUTPUT"
           echo "perf_mode=$(jq -r '.perfMode // "fast"' payload.json)" >> "$GITHUB_OUTPUT"
           echo "engine=$(jq -r '.engine // "flutter"' payload.json)" >> "$GITHUB_OUTPUT"
+          echo "flutter_version=$(jq -r '.flutterVersion // "3.41.9"' payload.json)" >> "$GITHUB_OUTPUT"
 
       - name: Cek mode
         if: steps.p.outputs.mode != 'zip'
@@ -84,6 +85,7 @@ jobs:
         if: steps.p.outputs.engine != 'native'
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ steps.p.outputs.flutter_version }}
           channel: stable
           cache: true
 
