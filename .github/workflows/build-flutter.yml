@@ -1,8 +1,9 @@
 name: Build Flutter APK
 
-# Kontrak dengan bot (server.js -> triggerWorkflow):
-#   inputs: jobId, userId, payload (JSON string)
-#   payload: { mode, url, buildType, perfMode, engine, tag }
+# Kontrak dengan bot (server.js):
+#   inputs : jobId, userId, payload (JSON string)
+#   payload zip : { mode:"zip", url, buildType, perfMode, engine, tag }
+#   payload url : { mode:"url", url, appName, iconUrl }   (Web2APK Flutter)
 #   artifact hasil build harus bernama: apk-<jobId>
 on:
   workflow_dispatch:
@@ -36,17 +37,20 @@ jobs:
           echo "mode=$(jq -r '.mode // "zip"' payload.json)" >> "$GITHUB_OUTPUT"
           echo "url=$(jq -r '.url // ""' payload.json)" >> "$GITHUB_OUTPUT"
           echo "build_type=$(jq -r '.buildType // "release"' payload.json)" >> "$GITHUB_OUTPUT"
-          echo "perf_mode=$(jq -r '.perfMode // "fast"' payload.json)" >> "$GITHUB_OUTPUT"
+          echo "perf_mode=$(jq -r '.perfMode // (if .mode == "url" then "low" else "fast" end)' payload.json)" >> "$GITHUB_OUTPUT"
           echo "engine=$(jq -r '.engine // "flutter"' payload.json)" >> "$GITHUB_OUTPUT"
           echo "flutter_version=$(jq -r '.flutterVersion // "3.41.9"' payload.json)" >> "$GITHUB_OUTPUT"
 
       - name: Cek mode
-        if: steps.p.outputs.mode != 'zip'
+        if: steps.p.outputs.mode != 'zip' && steps.p.outputs.mode != 'url'
+        env:
+          MODE: ${{ steps.p.outputs.mode }}
         run: |
-          echo "Mode '${{ steps.p.outputs.mode }}' tidak didukung workflow ini (hanya mode zip)."
+          echo "Mode '$MODE' tidak dikenal (hanya zip dan url)."
           exit 1
 
       - name: Download ZIP project
+        if: steps.p.outputs.mode == 'zip'
         env:
           ZIP_URL: ${{ steps.p.outputs.url }}
           GH_TOKEN: ${{ github.token }}
@@ -61,6 +65,7 @@ jobs:
           unzip -t project.zip > /dev/null || { echo "File bukan ZIP valid"; exit 1; }
 
       - name: Extract ZIP
+        if: steps.p.outputs.mode == 'zip'
         run: |
           set -e
           unzip -q project.zip -d project_raw
@@ -89,6 +94,148 @@ jobs:
           channel: stable
           cache: true
 
+      # Web2APK (Flutter): bikin project WebView dari URL + nama app + ikon
+      - name: Buat project Web2APK
+        if: steps.p.outputs.mode == 'url'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          WEB_URL=$(jq -r '.url // ""' payload.json)
+          APP_NAME=$(jq -r '.appName // "Web App"' payload.json | tr -d '\r\n' | cut -c1-60)
+          ICON_URL=$(jq -r '.iconUrl // ""' payload.json)
+          [ -z "$APP_NAME" ] && APP_NAME="Web App"
+
+          case "$WEB_URL" in
+            http://*|https://*) ;;
+            *) echo "URL website tidak valid: $WEB_URL"; exit 1 ;;
+          esac
+          if printf '%s' "$WEB_URL" | grep -q "[[:space:]'\"<>\\\\]"; then
+            echo "URL website mengandung karakter terlarang"; exit 1
+          fi
+
+          H=$(printf '%s' "$WEB_URL|$APP_NAME" | md5sum | cut -c1-8)
+          flutter create --org "com.web2apk.a$H" --project-name webapp --platforms android project_w2a
+          cd project_w2a
+          rm -rf test
+          flutter pub add webview_flutter
+
+          export WEB_URL APP_NAME
+          python3 - << 'PY'
+          import os, re
+          url = os.environ["WEB_URL"]
+          name = os.environ["APP_NAME"]
+
+          dart = """import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const String kStartUrl = r'''__URL__''';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const WebApp());
+          }
+
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return const MaterialApp(
+                debugShowCheckedModeBanner: false,
+                home: WebPage(),
+              );
+            }
+          }
+
+          class WebPage extends StatefulWidget {
+            const WebPage({super.key});
+
+            @override
+            State<WebPage> createState() => _WebPageState();
+          }
+
+          class _WebPageState extends State<WebPage> {
+            late final WebViewController _controller;
+            int _progress = 0;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onProgress: (int p) {
+                      if (mounted) setState(() => _progress = p);
+                    },
+                  ),
+                )
+                ..loadRequest(Uri.parse(kStartUrl));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (bool didPop, Object? result) async {
+                  if (didPop) return;
+                  if (await _controller.canGoBack()) {
+                    await _controller.goBack();
+                  } else {
+                    SystemNavigator.pop();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                    child: Column(
+                      children: [
+                        if (_progress < 100)
+                          LinearProgressIndicator(value: _progress / 100),
+                        Expanded(child: WebViewWidget(controller: _controller)),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          """.replace("__URL__", url)
+          open("lib/main.dart", "w", encoding="utf-8").write(dart)
+
+          mp = "android/app/src/main/AndroidManifest.xml"
+          t = open(mp, encoding="utf-8").read()
+          esc = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+          t = re.sub(r'android:label="[^"]*"', lambda m: 'android:label="%s"' % esc, t, count=1)
+          if "android.permission.INTERNET" not in t:
+              t = re.sub(r"(<manifest[^>]*>)", lambda m: m.group(1) + '\n    <uses-permission android:name="android.permission.INTERNET"/>', t, count=1)
+          if "usesCleartextTraffic" not in t:
+              t = t.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          open(mp, "w", encoding="utf-8").write(t)
+          PY
+
+          # Ikon (opsional, kalau gagal tetap pakai ikon default)
+          if [ -n "$ICON_URL" ]; then
+            (
+              set -e
+              mkdir -p assets
+              if ! curl -fL --retry 3 "$ICON_URL" -o icon_raw; then
+                curl -fL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$ICON_URL" -o icon_raw
+              fi
+              if command -v convert >/dev/null 2>&1; then
+                convert "icon_raw[0]" -resize 512x512^ -gravity center -extent 512x512 "png32:assets/icon.png"
+              else
+                cp icon_raw assets/icon.png
+              fi
+              flutter pub add --dev flutter_launcher_icons
+              printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' > flutter_launcher_icons.yaml
+              dart run flutter_launcher_icons
+            ) || echo "Ikon gagal diproses, pakai ikon default."
+          fi
+
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/project_w2a" >> "$GITHUB_ENV"
+
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
@@ -101,11 +248,49 @@ jobs:
 
           if [ "$ENGINE" = "native" ]; then
             echo "Engine NATIVE (Gradle)"
-            SETTINGS=$(find . -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) | head -n1)
+            SETTINGS=$(find . -maxdepth 3 \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/node_modules/*' | head -n1)
             [ -z "$SETTINGS" ] && { echo "settings.gradle tidak ditemukan"; exit 1; }
             cd "$(dirname "$SETTINGS")"
-            if [ -f ./gradlew ]; then chmod +x ./gradlew; GR=./gradlew; else GR=gradle; fi
-            if [ "$BUILD_TYPE" = "debug" ]; then $GR --no-daemon assembleDebug; else $GR --no-daemon assembleRelease; fi
+            echo "Root Gradle: $(pwd)"
+
+            # sdk.dir bawaan project (mis. dari Termux) tidak berlaku di runner
+            rm -f local.properties
+
+            # wrapper: buang BOM + CRLF supaya terbaca di Linux
+            if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+              sed -i '1s/^\xEF\xBB\xBF//; s/\r$//' gradle/wrapper/gradle-wrapper.properties
+            fi
+            if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+              sed -i 's/\r$//' gradlew
+              chmod +x gradlew
+              GR=./gradlew
+            else
+              echo "gradlew/wrapper tidak lengkap, pakai gradle bawaan runner"
+              GR=gradle
+            fi
+
+            # pastikan lisensi + platform SDK sesuai compileSdk project
+            if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+              CSDK=$(grep -RhoE 'compileSdk(Version)?[ =]+[0-9]+' --include=*.gradle --include=*.kts . 2>/dev/null | grep -oE '[0-9]+$' | sort -nr | head -1 || true)
+              if [ -n "$CSDK" ] && [ ! -d "$ANDROID_HOME/platforms/android-$CSDK" ]; then
+                yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-$CSDK" >/dev/null 2>&1 || true
+              fi
+            fi
+
+            if [ "$BUILD_TYPE" = "debug" ]; then TASK=assembleDebug; else TASK=assembleRelease; fi
+            run_gradle() {
+              $GR --no-daemon --stacktrace \
+                -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+                -Pandroid.suppressUnsupportedCompileSdk=36 \
+                "$TASK"
+            }
+            if ! run_gradle; then
+              echo "Gradle gagal, coba ulang sekali dengan state bersih..."
+              $GR --stop >/dev/null 2>&1 || true
+              rm -rf ~/.gradle/daemon 2>/dev/null || true
+              run_gradle
+            fi
           else
             echo "Engine FLUTTER"
             if [ "$PERF_MODE" = "low" ]; then PLAT="android-arm,android-arm64"; else PLAT="android-arm64"; fi
